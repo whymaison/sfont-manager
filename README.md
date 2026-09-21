@@ -18,3 +18,5 @@ cargo build --release
 ```
 
 The program scans for **all proffie SoundFonts** in the library folder — (every soundfont has a config.ini file).
+
+AI was used in some parts but all was reviewed by me before committing.
