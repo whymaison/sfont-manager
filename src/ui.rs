@@ -9,6 +9,7 @@ use ratatui::{
 };
 
 use crate::app::{App, Screen};
+use crate::config;
 use crate::library::human_bytes;
 use crate::profile::Profile;
 
@@ -23,6 +24,9 @@ pub fn draw(f: &mut Frame, app: &App) {
         Screen::ExportPick     => draw_export_pick(f, app),
         Screen::ResultLog      => draw_result_log(f, app),
         Screen::Popup          => { draw_browser(f, app); draw_popup(f, app); }
+        Screen::ConfigMap      => draw_config_map(f, app),
+        Screen::ConfigPick     => draw_config_pick(f, app),
+        Screen::ConfigConfirm  => draw_config_confirm(f, app),
     }
 }
 
@@ -73,6 +77,11 @@ fn draw_browser(f: &mut Frame, app: &App) {
                 format!("{:>10}  {:>5} files", font.size_human(), font.file_count),
                 Style::default().fg(Color::DarkGray),
             ),
+            match app.active_blades {
+                Some(n) if app.has_config(font, n) => Span::styled(format!("  ⚙ {n}"), Style::default().fg(Color::Green)),
+                Some(_) => Span::styled("  ⚙ –", Style::default().fg(Color::Red)),
+                None => Span::raw(""),
+            },
         ]);
         ListItem::new(line)
     }).collect();
@@ -102,7 +111,7 @@ fn draw_browser(f: &mut Frame, app: &App) {
 
     // Keybinds
     let keys = Paragraph::new(
-        " [Space] Toggle  [E] Edit Order  [S] Save  [L] Load  [D] Diff  [X] Export  [A] All  [C] Clear  [Q] Quit"
+        " [Space] Toggle  [E] Edit Order  [S] Save  [L] Load  [D] Diff  [X] Export  [G] Configs  [A] All  [C] Clear  [Q] Quit"
     )
     .style(Style::default().fg(Color::DarkGray));
     f.render_widget(keys, chunks[3]);
@@ -432,7 +441,7 @@ fn draw_export_pick(f: &mut Frame, app: &App) {
     let area = f.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(5), Constraint::Length(3)])
+        .constraints([Constraint::Min(5), Constraint::Length(5)])
         .split(area);
 
     let items: Vec<ListItem> = app.saved_profiles.iter().enumerate().map(|(i, path)| {
@@ -466,8 +475,43 @@ fn draw_export_pick(f: &mut Frame, app: &App) {
         .join("profiles")
         .display()
         .to_string();
+
+    // Config status for the highlighted profile
+    let (blade_label, status, ok) = match app.active_blades {
+        None => ("fonts only".to_string(), "No config will be generated.".to_string(), true),
+        Some(n) => match app.stores.get(&n) {
+            None => (format!("{n} blades"), format!("No {n}-blade configs stored — soundfonts only."), false),
+            Some(store) => match app.saved_profiles.get(app.load_cursor).and_then(|p| Profile::load(p).ok()) {
+                None => (format!("{n} blades"), "Cannot read profile.".to_string(), false),
+                Some(prof) => {
+                    let missing = config::missing_for_profile(store, &app.library, &prof.fonts);
+                    if missing.is_empty() {
+                        (format!("{n} blades"), format!("All {} fonts have a {n}-blade config — a full config will be generated.", prof.fonts.len()), true)
+                    } else {
+                        let shown: Vec<String> = missing.iter().take(3).cloned().collect();
+                        let more = if missing.len() > 3 { format!(" +{} more", missing.len() - 3) } else { String::new() };
+                        (format!("{n} blades"),
+                         format!("⚠ {} font(s) lack a {n}-blade config ({}{more}) — soundfonts ONLY, no config.", missing.len(), shown.join(", ")),
+                         false)
+                    }
+                }
+            },
+        },
+    };
+    let lines = vec![
+        Line::from(format!(" Copies to: {dest}/<profile_name>/    [Enter] Export  [Esc] Cancel")),
+        Line::from(vec![
+            Span::raw(" Config: "),
+            Span::styled(format!("[{blade_label}]"), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+            Span::raw("   [B] change blade count"),
+        ]),
+        Line::from(Span::styled(
+            format!(" {status}"),
+            Style::default().fg(if ok { Color::Green } else { Color::LightRed }),
+        )),
+    ];
     f.render_widget(
-        Paragraph::new(format!(" Copies to: {dest}/<profile_name>/    [Enter] Export  [Esc] Cancel"))
+        Paragraph::new(lines)
             .style(Style::default().fg(Color::DarkGray))
             .block(Block::default().borders(Borders::ALL)),
         chunks[1],
@@ -486,7 +530,9 @@ fn draw_result_log(f: &mut Frame, app: &App) {
     let visible_lines: Vec<ListItem> = app.result_log.iter()
         .skip(app.log_scroll)
         .map(|line| {
-            let style = if line.starts_with('✓') {
+            let style = if line.starts_with('⚠') {
+                Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)
+            } else if line.starts_with('✓') {
                 Style::default().fg(Color::Green)
             } else if line.starts_with("SKIP") {
                 Style::default().fg(Color::Yellow)
@@ -542,4 +588,197 @@ fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(popup_layout[1])[1]
+}
+
+// ─── Config map ───────────────────────────────────────────────────────────────
+
+fn draw_config_map(f: &mut Frame, app: &App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(5),
+            Constraint::Length(5),
+            Constraint::Length(2),
+        ])
+        .split(f.area());
+
+    // Title with blade-count selector
+    let mut spans = vec![Span::raw(" ⚙  Config Map  ·  Blades: ")];
+    for n in app.stores.keys() {
+        let sel = app.active_blades == Some(*n);
+        spans.push(Span::styled(
+            format!(" {n} "),
+            if sel { Style::default().fg(Color::Black).bg(Color::Yellow) } else { Style::default() },
+        ));
+    }
+    if app.stores.is_empty() {
+        spans.push(Span::raw("(none imported yet)"));
+    }
+    let none_sel = app.active_blades.is_none();
+    spans.push(Span::styled(
+        " all ",
+        if none_sel { Style::default().fg(Color::Black).bg(Color::Yellow) } else { Style::default() },
+    ));
+    if app.config_only_missing {
+        spans.push(Span::styled("  ·  missing only", Style::default().fg(Color::LightRed)));
+    }
+    f.render_widget(
+        Paragraph::new(Line::from(spans))
+            .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+            .block(Block::default().borders(Borders::ALL)),
+        chunks[0],
+    );
+
+    // Rows
+    let visible = app.config_visible();
+    let counts: Vec<usize> = match app.active_blades {
+        Some(n) => vec![n],
+        None => app.stores.keys().copied().collect(),
+    };
+    let items: Vec<ListItem> = visible.iter().enumerate().map(|(pos, &fi)| {
+        let font = &app.library[fi];
+        let in_profile = app.selected.contains(&font.name);
+        let style = if pos == app.config_cursor {
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        } else if in_profile {
+            Style::default().fg(Color::Green)
+        } else {
+            Style::default()
+        };
+                let mut row = vec![
+            Span::styled(format!(" {} ", if in_profile { "◉" } else { "○" }), style),
+            Span::styled(format!("{:<35}", font.name), style),
+        ];
+        let mut display = String::new();
+        for n in &counts {
+            let preset = app.stores.get(n).and_then(|s| config::preset_for(s, &app.library, font));
+            if display.is_empty() {
+                if let Some(p) = preset {
+                    display = p.display.replace("\\n", " ");
+                }
+            }
+            row.push(match preset {
+                Some(_) => Span::styled(format!(" {n}✓"), Style::default().fg(Color::Green)),
+                None => Span::styled(format!(" {n}✗"), Style::default().fg(Color::LightRed)),
+            });
+        }
+        row.push(Span::styled(format!("   {display}"), Style::default().fg(Color::DarkGray)));
+        ListItem::new(Line::from(row))
+    }).collect();
+
+    let mut ls = ListState::default();
+    if !visible.is_empty() {
+        ls.select(Some(app.config_cursor.min(visible.len() - 1)));
+    }
+    let list = List::new(items)
+        .block(Block::default().borders(Borders::ALL)
+            .title(" Fonts  (✓ has config for that blade count, ✗ missing; ◉ = in current profile) "))
+        .highlight_style(Style::default().bg(Color::DarkGray));
+    f.render_stateful_widget(list, chunks[1], &mut ls);
+
+    // Summary
+    let mut lines: Vec<Line> = Vec::new();
+    match app.active_blades {
+        Some(n) if app.stores.contains_key(&n) => {
+            let (have, total, cov, sel_total, missing) = app.config_coverage(n);
+            lines.push(Line::from(format!(" {n}-blade configs: {have}/{total} library fonts")));
+            if sel_total == 0 {
+                lines.push(Line::from(" Current profile: no fonts selected"));
+            } else if missing.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!(" Current profile: {cov}/{sel_total} covered — full config can be exported"),
+                    Style::default().fg(Color::Green),
+                )));
+            } else {
+                let shown: Vec<String> = missing.iter().take(4).cloned().collect();
+                let more = if missing.len() > 4 { format!(" +{} more", missing.len() - 4) } else { String::new() };
+                lines.push(Line::from(Span::styled(
+                    format!(" Current profile: {cov}/{sel_total} covered — missing: {}{more}", shown.join(", ")),
+                    Style::default().fg(Color::LightRed),
+                )));
+            }
+        }
+        _ => lines.push(Line::from(" Press [I] to import a config file, [B] to choose a blade count")),
+    }
+    lines.push(Line::from(format!(" Stored in: {}", app.configs_dir.display())));
+    f.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().fg(Color::Magenta))
+            .block(Block::default().borders(Borders::ALL).title(" Summary ")),
+        chunks[2],
+    );
+
+    f.render_widget(
+        Paragraph::new(" [↑/↓] Move  [B] Blade count  [F] Missing only  [I] Import config  [Esc] Back")
+            .style(Style::default().fg(Color::DarkGray)),
+        chunks[3],
+    );
+}
+
+fn draw_config_pick(f: &mut Frame, app: &App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(5), Constraint::Length(2)])
+        .split(f.area());
+
+    let items: Vec<ListItem> = app.picker_entries.iter().enumerate().map(|(i, e)| {
+        let style = if i == app.picker_cursor {
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        } else if e.is_dir {
+            Style::default().fg(Color::Cyan)
+        } else {
+            Style::default()
+        };
+        ListItem::new(Line::from(Span::styled(format!(" {}", e.name), style)))
+    }).collect();
+
+    let mut ls = ListState::default();
+    if !app.picker_entries.is_empty() {
+        ls.select(Some(app.picker_cursor));
+    }
+    let list = List::new(items)
+        .block(Block::default().borders(Borders::ALL)
+            .title(format!(" Select config (.h) — {} ", app.picker_dir.display())))
+        .highlight_style(Style::default().bg(Color::DarkGray));
+    f.render_stateful_widget(list, chunks[0], &mut ls);
+
+    let hint = if app.picker_entries.is_empty() {
+        " No .h files here — put configs in this folder or go up with [Backspace]   [Esc] Cancel"
+    } else {
+        " [Enter] Open folder / Import file  [Backspace] Parent folder  [Esc] Cancel"
+    };
+    f.render_widget(Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)), chunks[1]);
+}
+
+fn draw_config_confirm(f: &mut Frame, app: &App) {
+    let Some(p) = &app.pending_import else { return };
+    let n = p.parsed.blades;
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!("{} is a {n}-blade config, but a {n}-blade config is already stored", p.file_name),
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from("Its template (the parts outside the presets) is DIFFERENT from the stored one:"),
+    ];
+    if p.top_changed {
+        lines.push(Line::from("  • top section differs (defines, blade/button setup, includes)"));
+    }
+    if p.bottom_changed {
+        lines.push(Line::from("  • bottom section differs (BladeConfig / buttons)"));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from("The new presets will be stored either way (existing fonts are overwritten)."));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled("  [Y] Replace the stored template with the uploaded one", Style::default().fg(Color::Green))));
+    lines.push(Line::from(Span::styled("  [K] Keep the stored template, import presets only", Style::default().fg(Color::Cyan))));
+    lines.push(Line::from(Span::styled("  [Esc] Cancel — nothing is changed", Style::default().fg(Color::DarkGray))));
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(Block::default().borders(Borders::ALL).title(" Template mismatch ")
+                .style(Style::default().fg(Color::White))),
+        f.area(),
+    );
 }

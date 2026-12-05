@@ -1,6 +1,7 @@
 // src/main.rs
 
 mod app;
+mod config;
 mod library;
 mod profile;
 mod ui;
@@ -170,8 +171,10 @@ fn run<B: ratatui::backend::Backend>(terminal: &mut Terminal<B>, app: &mut App) 
                         app.screen = Screen::DiffPick;
                     }
                 }
+                KeyCode::Char('g') | KeyCode::Char('G') => app.open_config_map(),
                 KeyCode::Char('x') | KeyCode::Char('X') => {
                     app.reload_profiles();
+                    app.reload_stores();
                     if app.saved_profiles.is_empty() {
                         app.popup_message = "No saved profiles to export.".into();
                         app.screen = Screen::Popup;
@@ -265,12 +268,46 @@ fn run<B: ratatui::backend::Backend>(terminal: &mut Terminal<B>, app: &mut App) 
                 KeyCode::Up | KeyCode::Char('k') => app.load_cursor_up(),
                 KeyCode::Down | KeyCode::Char('j') => app.load_cursor_down(),
                 KeyCode::Enter => app.confirm_export(),
+                KeyCode::Char('b') | KeyCode::Char('B') | KeyCode::Tab
+                | KeyCode::Left | KeyCode::Right => app.cycle_active_blades(),
+                _ => {}
+            },
+
+            // ── Config map ────────────────────────────────────────────────────
+            Screen::ConfigMap => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => app.screen = Screen::Browser,
+                KeyCode::Up | KeyCode::Char('k') => app.config_cursor_up(),
+                KeyCode::Down | KeyCode::Char('j') => app.config_cursor_down(),
+                KeyCode::Char('b') | KeyCode::Char('B') | KeyCode::Tab => app.cycle_active_blades(),
+                KeyCode::Char('f') | KeyCode::Char('F') => {
+                    app.config_only_missing = !app.config_only_missing;
+                    app.config_cursor = 0;
+                }
+                KeyCode::Char('i') | KeyCode::Char('I') => app.open_config_picker(),
+                _ => {}
+            },
+
+            // ── Config file picker ────────────────────────────────────────────
+            Screen::ConfigPick => match key.code {
+                KeyCode::Esc => app.screen = Screen::ConfigMap,
+                KeyCode::Up | KeyCode::Char('k') => app.picker_cursor_up(),
+                KeyCode::Down | KeyCode::Char('j') => app.picker_cursor_down(),
+                KeyCode::Backspace | KeyCode::Left => app.picker_up_dir(),
+                KeyCode::Enter => app.picker_enter(),
+                _ => {}
+            },
+
+            // ── Template-mismatch confirmation ────────────────────────────────
+            Screen::ConfigConfirm => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => app.finish_import(true),
+                KeyCode::Char('k') | KeyCode::Char('K') => app.finish_import(false),
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => app.cancel_import(),
                 _ => {}
             },
 
             // ── Result log ────────────────────────────────────────────────────
             Screen::ResultLog => match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => app.screen = Screen::Browser,
+                KeyCode::Esc | KeyCode::Char('q') => app.screen = app.log_return.clone(),
                 KeyCode::Up | KeyCode::Char('k') => app.log_scroll_up(),
                 KeyCode::Down | KeyCode::Char('j') => {
                     app.log_scroll_down(app.result_log.len());

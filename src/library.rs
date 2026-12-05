@@ -12,6 +12,41 @@ pub struct SoundFont {
     pub path: PathBuf,
     pub size_bytes: u64,
     pub file_count: u64,
+    /// Immediate parent folder within the library (None if directly in the root).
+    #[serde(default)]
+    pub parent: Option<String>,
+}
+
+/// True when another font in the library has the same leaf folder name
+/// (compared case-insensitively), e.g. Blue/Crossguard and Yellow/Crossguard.
+pub fn leaf_is_ambiguous(font: &SoundFont, library: &[SoundFont]) -> bool {
+    let Some(leaf) = font.path.file_name().map(|n| n.to_string_lossy().to_lowercase()) else {
+        return false;
+    };
+    library
+        .iter()
+        .filter(|f| {
+            f.path.file_name().map(|n| n.to_string_lossy().to_lowercase()).as_deref() == Some(leaf.as_str())
+        })
+        .count()
+        > 1
+}
+
+/// Name used for the exported folder (after the slot number) and in generated
+/// configs: `LEAF`, or `PARENT_LEAF` when the leaf is shared by several fonts.
+/// Always ALL CAPS.
+pub fn export_name(font: &SoundFont, library: &[SoundFont]) -> String {
+    let leaf = font
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_uppercase())
+        .unwrap_or_else(|| font.name.to_uppercase());
+    if leaf_is_ambiguous(font, library) {
+        if let Some(parent) = &font.parent {
+            return format!("{}_{}", parent.to_uppercase(), leaf);
+        }
+    }
+    leaf
 }
 
 impl SoundFont {
@@ -55,8 +90,15 @@ pub fn scan_library(library_dir: &Path) -> Result<Vec<SoundFont>> {
             continue; // config.ini sitting directly in the library root — skip
         }
 
+        let comps: Vec<_> = rel.components().collect();
+        let parent = if comps.len() >= 2 {
+            Some(comps[comps.len() - 2].as_os_str().to_string_lossy().to_string())
+        } else {
+            None
+        };
+
         let (size_bytes, file_count) = dir_stats(&folder_path);
-        fonts.push(SoundFont { name, path: folder_path, size_bytes, file_count });
+        fonts.push(SoundFont { name, path: folder_path, size_bytes, file_count, parent });
     }
 
     // Sort alphabetically by label
@@ -87,15 +129,9 @@ pub fn export_profile_numbered(
                 log.push(format!("SKIP {name} (not found in library)"));
             }
             Some(font) => {
-                // Leaf folder name from the actual path
-                let leaf = font
-                    .path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| name.clone());
-
-                // Destination: "<slot+1>-<leaf>"
-                let dst_name = format!("{}-{}", slot + 1, leaf);
+                // Destination: "<slot+1>-<LEAF>" or "<slot+1>-<PARENT_LEAF>" when the
+                // leaf name is shared by several fonts (always ALL CAPS)
+                let dst_name = format!("{}-{}", slot + 1, export_name(font, library));
                 let dst = out.join(&dst_name);
 
                 copy_dir_all(&font.path, &dst)

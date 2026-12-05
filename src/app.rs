@@ -1,8 +1,9 @@
 // src/app.rs — TUI state machine
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
+use crate::config::{self, ConfigStore, ParsedConfig};
 use crate::library::{export_profile_numbered, human_bytes, SoundFont};
 use crate::profile::{diff_profiles, Profile, ProfileDiff};
 
@@ -22,6 +23,25 @@ pub enum Screen {
     /// Scrollable result log (export operations)
     ResultLog,
     Popup,
+    /// Config / blade-preset mapping screen (which fonts have configs)
+    ConfigMap,
+    /// File picker for choosing a config file to import
+    ConfigPick,
+    /// Warns that an upload's top/bottom differs from the stored template
+    ConfigConfirm,
+}
+
+pub struct PickerEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+}
+
+pub struct PendingImport {
+    pub parsed: ParsedConfig,
+    pub file_name: String,
+    pub top_changed: bool,
+    pub bottom_changed: bool,
 }
 
 pub struct App {
@@ -67,6 +87,21 @@ pub struct App {
 
     // ── popup ────────────────────────────────────────────────────────────────
     pub popup_message: String,
+
+    // ── configs ──────────────────────────────────────────────────────────────
+    pub configs_dir: PathBuf,
+    /// One store per blade count (3, 5, ...)
+    pub stores: BTreeMap<usize, ConfigStore>,
+    /// Blade count used by the config map and by export (None = fonts only)
+    pub active_blades: Option<usize>,
+    pub config_cursor: usize,
+    pub config_only_missing: bool,
+    pub picker_dir: PathBuf,
+    pub picker_entries: Vec<PickerEntry>,
+    pub picker_cursor: usize,
+    pub pending_import: Option<PendingImport>,
+    /// Screen the result log returns to on Esc
+    pub log_return: Screen,
 }
 
 pub struct DiffDisplay {
@@ -82,6 +117,10 @@ pub struct DiffDisplay {
 impl App {
     pub fn new(library: Vec<SoundFont>, library_path: PathBuf, profiles_dir: PathBuf) -> Self {
         let saved_profiles = Self::scan_profiles(&profiles_dir);
+        let configs_dir = config::configs_dir(&library_path);
+        let stores = config::load_all_stores(&configs_dir);
+        let active_blades = stores.keys().next().copied();
+        let picker_dir = config::config_library_dir(&library_path);
         App {
             library,
             library_path,
@@ -102,6 +141,16 @@ impl App {
             result_log: Vec::new(),
             log_scroll: 0,
             popup_message: String::new(),
+            configs_dir,
+            stores,
+            active_blades,
+            config_cursor: 0,
+            config_only_missing: false,
+            picker_dir,
+            picker_entries: Vec::new(),
+            picker_cursor: 0,
+            pending_import: None,
+            log_return: Screen::Browser,
         }
     }
 
@@ -396,15 +445,53 @@ impl App {
             .parent()
             .unwrap_or(&self.library_path)
             .join("profiles");
+
+        // ── config pre-check (reported at the top of the log) ────────────────
+        let mut notices: Vec<String> = Vec::new();
+        let mut config_text: Option<(usize, String)> = None;
+        match self.active_blades {
+            None => notices.push("Config: not requested — exporting soundfonts only".into()),
+            Some(n) => match self.stores.get(&n) {
+                None => notices.push(format!(
+                    "⚠ No {n}-blade configs stored — exporting soundfonts only, NO config generated"
+                )),
+                Some(store) => {
+                    let missing = config::missing_for_profile(store, &self.library, &profile.fonts);
+                    if missing.is_empty() {
+                        match config::generate_config(store, &self.library, &profile.fonts) {
+                            Ok(text) => config_text = Some((n, text)),
+                            Err(e) => notices.push(format!("⚠ Config generation failed: {e}")),
+                        }
+                    } else {
+                        notices.push(format!(
+                            "⚠ NO CONFIG GENERATED — {} of {} fonts have no {n}-blade config (soundfonts exported anyway)",
+                            missing.len(),
+                            profile.fonts.len()
+                        ));
+                        for m in missing {
+                            notices.push(format!("⚠   missing: {m}"));
+                        }
+                    }
+                }
+            },
+        }
+
         match export_profile_numbered(&self.library, &dest, &profile.name, &profile.fonts) {
             Ok(log) => {
                 let out = dest.join(&profile.name);
-                self.result_log = log;
-                self.result_log.insert(
-                    0,
-                    format!("Exported \"{}\" → {}", profile.name, out.display()),
-                );
+                let mut lines = vec![format!("Exported \"{}\" → {}", profile.name, out.display())];
+                lines.extend(notices);
+                if let Some((n, text)) = config_text {
+                    let file = out.join(format!("{}_{}blades.h", profile.name, n));
+                    match std::fs::write(&file, text) {
+                        Ok(()) => lines.push(format!("✓ Config ({n} blades) written  →  {}", file.display())),
+                        Err(e) => lines.push(format!("⚠ Could not write config: {e}")),
+                    }
+                }
+                lines.extend(log);
+                self.result_log = lines;
                 self.log_scroll = 0;
+                self.log_return = Screen::Browser;
                 self.screen = Screen::ResultLog;
             }
             Err(e) => {
@@ -425,3 +512,226 @@ impl App {
         }
     }
 }
+
+// ─── config / blade-preset management ────────────────────────────────────────
+
+impl App {
+    pub fn show_log(&mut self, lines: Vec<String>, ret: Screen) {
+        self.result_log = lines;
+        self.log_scroll = 0;
+        self.log_return = ret;
+        self.screen = Screen::ResultLog;
+    }
+
+    pub fn reload_stores(&mut self) {
+        self.stores = config::load_all_stores(&self.configs_dir);
+        if let Some(n) = self.active_blades {
+            if !self.stores.contains_key(&n) {
+                self.active_blades = self.stores.keys().next().copied();
+            }
+        }
+    }
+
+    /// Cycle: each stored blade count, then "fonts only" (None).
+    pub fn cycle_active_blades(&mut self) {
+        let mut opts: Vec<Option<usize>> = self.stores.keys().map(|k| Some(*k)).collect();
+        opts.push(None);
+        let pos = opts.iter().position(|o| *o == self.active_blades).unwrap_or(opts.len() - 1);
+        self.active_blades = opts[(pos + 1) % opts.len()];
+        self.config_cursor = 0;
+    }
+
+    fn font_has_config(&self, font: &SoundFont, blades: usize) -> bool {
+        match self.stores.get(&blades) {
+            Some(store) => config::preset_for(store, &self.library, font).is_some(),
+            None => false,
+        }
+    }
+
+    pub fn has_config(&self, font: &SoundFont, blades: usize) -> bool {
+        self.font_has_config(font, blades)
+    }
+
+    /// Library indices shown on the config map (optionally only fonts lacking a config).
+    pub fn config_visible(&self) -> Vec<usize> {
+        (0..self.library.len())
+            .filter(|&i| match (self.config_only_missing, self.active_blades) {
+                (true, Some(n)) => !self.font_has_config(&self.library[i], n),
+                _ => true,
+            })
+            .collect()
+    }
+
+    pub fn open_config_map(&mut self) {
+        self.reload_stores();
+        self.config_cursor = 0;
+        self.screen = Screen::ConfigMap;
+    }
+
+    pub fn config_cursor_up(&mut self) {
+        if self.config_cursor > 0 {
+            self.config_cursor -= 1;
+        }
+    }
+    pub fn config_cursor_down(&mut self) {
+        if self.config_cursor + 1 < self.config_visible().len() {
+            self.config_cursor += 1;
+        }
+    }
+
+    /// (fonts with config, total fonts, selected-profile fonts covered, selected total, missing names)
+    pub fn config_coverage(&self, blades: usize) -> (usize, usize, usize, usize, Vec<String>) {
+        let have = self.library.iter().filter(|f| self.font_has_config(f, blades)).count();
+        let fonts = self.working_profile().fonts;
+        let missing = match self.stores.get(&blades) {
+            Some(store) => config::missing_for_profile(store, &self.library, &fonts),
+            None => fonts.clone(),
+        };
+        (have, self.library.len(), fonts.len() - missing.len(), fonts.len(), missing)
+    }
+
+    // ── file picker ──────────────────────────────────────────────────────────
+
+    pub fn open_config_picker(&mut self) {
+        self.picker_dir = config::config_library_dir(&self.library_path);
+        let _ = std::fs::create_dir_all(&self.picker_dir);
+        self.load_picker_entries();
+        self.screen = Screen::ConfigPick;
+    }
+
+    pub fn load_picker_entries(&mut self) {
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&self.picker_dir) {
+            for e in rd.filter_map(|e| e.ok()) {
+                let path = e.path();
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                if path.is_dir() {
+                    dirs.push(PickerEntry { name: format!("{name}/"), path, is_dir: true });
+                } else if path.extension().map(|x| x.eq_ignore_ascii_case("h")).unwrap_or(false) {
+                    files.push(PickerEntry { name, path, is_dir: false });
+                }
+            }
+        }
+        dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        self.picker_entries = dirs;
+        self.picker_entries.extend(files);
+        self.picker_cursor = 0;
+    }
+
+    pub fn picker_up_dir(&mut self) {
+        if let Some(parent) = self.picker_dir.parent().map(|p| p.to_path_buf()) {
+            self.picker_dir = parent;
+            self.load_picker_entries();
+        }
+    }
+
+    pub fn picker_cursor_up(&mut self) {
+        if self.picker_cursor > 0 {
+            self.picker_cursor -= 1;
+        }
+    }
+    pub fn picker_cursor_down(&mut self) {
+        if self.picker_cursor + 1 < self.picker_entries.len() {
+            self.picker_cursor += 1;
+        }
+    }
+
+    pub fn picker_enter(&mut self) {
+        let Some(entry) = self.picker_entries.get(self.picker_cursor) else { return };
+        let (path, is_dir) = (entry.path.clone(), entry.is_dir);
+        if is_dir {
+            self.picker_dir = path;
+            self.load_picker_entries();
+        } else {
+            self.begin_import(path);
+        }
+    }
+
+    // ── import ───────────────────────────────────────────────────────────────
+
+    fn begin_import(&mut self, path: PathBuf) {
+        let file_name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.show_log(vec![format!("⚠ Cannot read {}: {e}", path.display())], Screen::ConfigMap);
+                return;
+            }
+        };
+        let parsed = match config::parse_config(&text) {
+            Ok(p) => p,
+            Err(e) => {
+                self.show_log(vec![format!("⚠ Import failed for {file_name}: {e}")], Screen::ConfigMap);
+                return;
+            }
+        };
+        if let Some(existing) = self.stores.get(&parsed.blades) {
+            let (top_changed, bottom_changed) = config::template_diff(existing, &parsed);
+            if top_changed || bottom_changed {
+                self.pending_import = Some(PendingImport { parsed, file_name, top_changed, bottom_changed });
+                self.screen = Screen::ConfigConfirm;
+                return;
+            }
+        }
+        self.finish_import_with(parsed, &file_name, false);
+    }
+
+    /// Called from the confirm screen. `replace` = overwrite the stored top/bottom.
+    pub fn finish_import(&mut self, replace: bool) {
+        if let Some(p) = self.pending_import.take() {
+            self.finish_import_with(p.parsed, &p.file_name, replace);
+        } else {
+            self.screen = Screen::ConfigMap;
+        }
+    }
+
+    pub fn cancel_import(&mut self) {
+        self.pending_import = None;
+        self.screen = Screen::ConfigMap;
+    }
+
+    fn finish_import_with(&mut self, parsed: ParsedConfig, file_name: &str, replace: bool) {
+        let n = parsed.blades;
+        let existing = self.stores.get(&n).cloned();
+        let (store, report) = config::apply_import(existing, &parsed, &self.library, file_name, replace);
+        if let Err(e) = store.save(&self.configs_dir) {
+            self.show_log(vec![format!("⚠ Could not save {n}-blade config store: {e}")], Screen::ConfigMap);
+            return;
+        }
+        self.stores.insert(n, store);
+        if self.active_blades.is_none() {
+            self.active_blades = Some(n);
+        }
+
+        let mut lines = vec![format!(
+            "Imported {file_name} as a {n}-blade config  ({} stored, {} overwritten, {} not in library)",
+            report.added.len() + report.overwritten.len(),
+            report.overwritten.len(),
+            report.unmatched.len()
+        )];
+        lines.push(if report.templates_replaced {
+            "✓ Top/bottom template replaced with the uploaded one".into()
+        } else {
+            "Top/bottom template kept as stored".into()
+        });
+        for w in &report.warnings {
+            lines.push(format!("⚠ {w}"));
+        }
+        for l in &report.overwritten {
+            lines.push(format!("✓ {l}  →  overwrote existing {n}-blade entry"));
+        }
+        for l in &report.added {
+            lines.push(format!("✓ {l}  →  new {n}-blade entry"));
+        }
+        for (name, reason) in &report.unmatched {
+            lines.push(format!("SKIP {name} ({reason})"));
+        }
+        self.show_log(lines, Screen::ConfigMap);
+    }
+}
+
